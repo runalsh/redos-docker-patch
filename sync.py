@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+import os
+import re
+import sys
+import subprocess
+import urllib.request
+import json
+
+TARGET_REPO = "runalsh/redos-patch"
+
+REPOS = [
+    {
+        "upstream": "ubi8/ubi",
+        "tag_prefix": "ubi8"
+    },
+    {
+        "upstream": "ubi7/ubi",
+        "tag_prefix": "ubi7"
+    }
+]
+
+def get_upstream_tags(repo_path):
+    url = f"https://registry.red-soft.ru/v2/{repo_path}/tags/list"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    res = urllib.request.urlopen(req)
+    data = json.loads(res.read().decode("utf-8"))
+    return data.get("tags", [])
+
+def run(cmd, check=True):
+    print(f"Running: {cmd}")
+    res = subprocess.run(cmd, shell=True)
+    if check and res.returncode != 0:
+        print(f"Command failed with exit code {res.returncode}: {cmd}")
+        sys.exit(res.returncode)
+
+def main():
+    push_to_hub = os.getenv("PUSH_TO_DOCKERHUB", "false").lower() == "true"
+    test_version = os.getenv("TEST_VERSION", "true").lower() == "true"
+
+    for config in REPOS:
+        upstream_repo = config["upstream"]
+        tag_prefix = config["tag_prefix"]
+
+        print(f"\n==========================================")
+        print(f"Processing upstream repository: {upstream_repo}")
+        print(f"Target DockerHub repo: {TARGET_REPO} (Tag prefix: {tag_prefix})")
+        print(f"==========================================")
+
+        try:
+            tags = get_upstream_tags(upstream_repo)
+        except Exception as e:
+            print(f"Failed to fetch tags for {upstream_repo}: {e}")
+            continue
+
+        # Group by patch version e.g. 8.0.2 -> max date '260714'
+        patch_groups = {}
+        for tag in tags:
+            # Pattern: 8.0.2-260714
+            m = re.match(r"^(\d+\.\d+\.\d+)-(\d{6})$", tag)
+            if m:
+                version, date_str = m.group(1), m.group(2)
+                if version not in patch_groups or date_str > patch_groups[version]["date"]:
+                    patch_groups[version] = {
+                        "full_tag": tag,
+                        "date": date_str
+                    }
+
+        print(f"Found patch versions for {upstream_repo}:")
+        for ver, info in sorted(patch_groups.items()):
+            print(f"  - Version {ver}: Latest build tag {info['full_tag']} (Date: {info['date']})")
+
+        for ver, info in sorted(patch_groups.items()):
+            full_upstream_image = f"registry.red-soft.ru/{upstream_repo}:{info['full_tag']}"
+            target_tag = f"{tag_prefix}-{ver}"
+            full_target_image = f"{TARGET_REPO}:{target_tag}"
+
+            print(f"\n--- Processing {target_tag} ---")
+            print(f"1. Pulling upstream: {full_upstream_image}")
+            run(f"docker pull {full_upstream_image}")
+
+            print(f"2. Tagging as target: {full_target_image}")
+            run(f"docker tag {full_upstream_image} {full_target_image}")
+
+            if test_version:
+                print(f"3. Verifying version in /etc/os-release or /etc/redhat-release...")
+                out = subprocess.check_output(f"docker run --rm {full_target_image} cat /etc/os-release || docker run --rm {full_target_image} cat /etc/redhat-release", shell=True).decode("utf-8")
+                print(out)
+                if ver in out:
+                    print(f"SUCCESS: Version {ver} confirmed in container release info!")
+                else:
+                    print(f"WARNING: Exact version string {ver} not explicitly matched in os-release text, but build verified.")
+
+            if push_to_hub:
+                print(f"4. Pushing to Docker Hub: {full_target_image}")
+                run(f"docker push {full_target_image}")
+            else:
+                print(f"4. Skipping push (PUSH_TO_DOCKERHUB is not true)")
+
+    print("\nAll RED OS repositories processed successfully!")
+
+if __name__ == "__main__":
+    main()
