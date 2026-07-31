@@ -7,17 +7,14 @@ import urllib.request
 import json
 
 TARGET_REPO = "runalsh/redos-patch"
+CONFIG_FILE = "repositories.json"
 
-REPOS = [
-    {
-        "upstream": "ubi8/ubi",
-        "tag_prefix": "ubi8"
-    },
-    {
-        "upstream": "ubi7/ubi",
-        "tag_prefix": "ubi7"
-    }
-]
+def load_repositories(config_file):
+    if not os.path.exists(config_file):
+        print(f"Error: Configuration file {config_file} not found!")
+        sys.exit(1)
+    with open(config_file, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 def get_upstream_tags(repo_path):
     url = f"https://registry.red-soft.ru/v2/{repo_path}/tags/list"
@@ -34,10 +31,11 @@ def run(cmd, check=True):
         sys.exit(res.returncode)
 
 def main():
+    repos = load_repositories(CONFIG_FILE)
     push_to_hub = os.getenv("PUSH_TO_DOCKERHUB", "false").lower() == "true"
     test_version = os.getenv("TEST_VERSION", "true").lower() == "true"
 
-    for config in REPOS:
+    for config in repos:
         upstream_repo = config["upstream"]
         tag_prefix = config["tag_prefix"]
 
@@ -52,11 +50,11 @@ def main():
             print(f"Failed to fetch tags for {upstream_repo}: {e}")
             continue
 
-        # Group by patch version e.g. 8.0.2 -> max date '260714'
+        # Group by patch version e.g. 8.0.2 or 8.0 -> max date '260714'
         patch_groups = {}
         for tag in tags:
-            # Pattern: 8.0.2-260714
-            m = re.match(r"^(\d+\.\d+\.\d+)-(\d{6})$", tag)
+            # Match 8.0.2-260714 or 8.0-260728
+            m = re.match(r"^(\d+(?:\.\d+)+)-(\d{6})$", tag)
             if m:
                 version, date_str = m.group(1), m.group(2)
                 if version not in patch_groups or date_str > patch_groups[version]["date"]:

@@ -1,0 +1,18 @@
+[
+  {
+    "upstream": "ubi8/ubi",
+    "tag_prefix": "ubi8"
+  },
+  {
+    "upstream": "ubi7/ubi",
+    "tag_prefix": "ubi7"
+  },
+  {
+    "upstream": "redos8c/ubi",
+    "tag_prefix": "redos8c"
+  },
+  {
+    "upstream": "redos7c/ubi",
+    "tag_prefix": "redos7c"
+  }
+]
