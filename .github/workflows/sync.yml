@@ -11,6 +11,12 @@ on:
       - 'README.md'
       - '**.md'
   workflow_dispatch:
+    inputs:
+      skip_exists_check:
+        description: 'Skip Docker Hub existence check and force sync/overwrite all images'
+        type: boolean
+        required: false
+        default: true
 
 jobs:
   sync-redos:
@@ -45,7 +51,7 @@ jobs:
           TEST_VERSION: 'true'
           PUSH_TO_DOCKERHUB: 'true'
           CLEANUP_DOCKER_IMAGES: 'true'
-          SKIP_EXISTS_CHECK: 'false'
+          SKIP_EXISTS_CHECK: ${{ inputs.skip_exists_check || 'true' }}
           ENABLE_TRIVY_SCAN: 'true'
         run: python3 sync.py
 

@@ -34,8 +34,7 @@ def main():
     repos = load_repositories(CONFIG_FILE)
     push_to_hub = os.getenv("PUSH_TO_DOCKERHUB", "false").lower() == "true"
     test_version = os.getenv("TEST_VERSION", "true").lower() == "true"
-    # For RED OS, existence check is IGNORED by default as requested
-    check_dockerhub_exists = os.getenv("CHECK_DOCKERHUB_EXISTS", "false").lower() == "true"
+    skip_exists_check = os.getenv("SKIP_EXISTS_CHECK", "true").lower() == "true"
     cleanup_docker_images = os.getenv("CLEANUP_DOCKER_IMAGES", "false").lower() == "true"
     enable_trivy = os.getenv("ENABLE_TRIVY_SCAN", "false").lower() == "true" or subprocess.run("which trivy >/dev/null 2>&1", shell=True).returncode == 0
 
@@ -80,12 +79,15 @@ def main():
 
             print(f"\n--- Processing {target_tag} ---")
 
-            if check_dockerhub_exists:
+            if not skip_exists_check:
                 print(f"Checking if {full_target_image} already exists on Docker Hub...")
                 check_cmd = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
                 if subprocess.run(check_cmd, shell=True).returncode == 0:
                     print(f"Tag {full_target_image} already exists on Docker Hub. Skipping!")
                     continue
+                print(f"Tag {full_target_image} not found on Docker Hub. Proceeding...")
+            else:
+                print(f"SKIP_EXISTS_CHECK is 'true'. Forcing sync for {full_target_image}...")
 
             print(f"1. Pulling upstream: {full_upstream_image}")
             run(f"docker pull {full_upstream_image}")
