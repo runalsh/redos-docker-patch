@@ -34,6 +34,12 @@ def main():
     repos = load_repositories(CONFIG_FILE)
     push_to_hub = os.getenv("PUSH_TO_DOCKERHUB", "false").lower() == "true"
     test_version = os.getenv("TEST_VERSION", "true").lower() == "true"
+    # For RED OS, existence check is IGNORED by default as requested
+    check_dockerhub_exists = os.getenv("CHECK_DOCKERHUB_EXISTS", "false").lower() == "true"
+    cleanup_docker_images = os.getenv("CLEANUP_DOCKER_IMAGES", "false").lower() == "true"
+    enable_trivy = os.getenv("ENABLE_TRIVY_SCAN", "false").lower() == "true" or subprocess.run("which trivy >/dev/null 2>&1", shell=True).returncode == 0
+
+    os.makedirs("trivy-reports", exist_ok=True)
 
     for config in repos:
         upstream_repo = config["upstream"]
@@ -68,11 +74,19 @@ def main():
             print(f"  - Version {ver}: Latest build tag {info['full_tag']} (Date: {info['date']})")
 
         for ver, info in sorted(patch_groups.items()):
-            full_upstream_image = f"registry.red-soft.ru/{upstream_repo}:{info['full_tag']}"
             target_tag = f"{tag_prefix}-{ver}"
             full_target_image = f"{TARGET_REPO}:{target_tag}"
+            full_upstream_image = f"registry.red-soft.ru/{upstream_repo}:{info['full_tag']}"
 
             print(f"\n--- Processing {target_tag} ---")
+
+            if check_dockerhub_exists:
+                print(f"Checking if {full_target_image} already exists on Docker Hub...")
+                check_cmd = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
+                if subprocess.run(check_cmd, shell=True).returncode == 0:
+                    print(f"Tag {full_target_image} already exists on Docker Hub. Skipping!")
+                    continue
+
             print(f"1. Pulling upstream: {full_upstream_image}")
             run(f"docker pull {full_upstream_image}")
 
@@ -88,11 +102,22 @@ def main():
                 else:
                     print(f"WARNING: Exact version string {ver} not explicitly matched in os-release text, but build verified.")
 
+            if enable_trivy:
+                print(f"4. Generating Trivy SBOM and scanning vulnerabilities for {full_target_image}...")
+                run(f"trivy image --format spdx-json --output trivy-reports/sbom-{target_tag}.json {full_target_image}", check=False)
+                print(f"--- Trivy Vulnerability Report for {full_target_image} ---")
+                run(f"trivy image --exit-code 0 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL {full_target_image}", check=False)
+                print(f"--------------------------------------------------------")
+
             if push_to_hub:
-                print(f"4. Pushing to Docker Hub: {full_target_image}")
+                print(f"5. Pushing to Docker Hub: {full_target_image}")
                 run(f"docker push {full_target_image}")
             else:
-                print(f"4. Skipping push (PUSH_TO_DOCKERHUB is not true)")
+                print(f"5. Skipping push (PUSH_TO_DOCKERHUB is not true)")
+
+            if cleanup_docker_images:
+                print(f"6. Removing local images to save disk space...")
+                run(f"docker rmi -f {full_upstream_image} {full_target_image}", check=False)
 
     print("\nAll RED OS repositories processed successfully!")
 

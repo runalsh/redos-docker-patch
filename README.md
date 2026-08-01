@@ -1,84 +1,66 @@
-# RED OS UBI Docker Patch Images
+# RED OS Docker Patch Images
 
-Automated archiving and version-tagging of **RED OS UBI** containers (`ubi8/ubi`, `ubi7/ubi`, `redos8c/ubi`, `redos7c/ubi`) from `registry.red-soft.ru` into **`runalsh/redos-patch`**.
+Automated sync and tag mapping for RED OS patch releases from `registry.red-soft.ru` into **`runalsh/redos-patch`**.
 
 ---
 
 ## ❓ Problem Statement
 
-The official RED OS registry tags images using weekly build dates (e.g., `8.0.2-260526`, `8.0-260728`, `7.3-260727`).
+RED OS distributes image updates on their official registry (`registry.red-soft.ru`).
 
-### Key Issues:
-1. **Upstream Tag Rotation & Purging**: Upstream maintains weekly date tags for current builds. Older build tags for previous patch releases (e.g., `8.0.2`) eventually get deleted or replaced as new minor/patch versions (`8.0.3`) are released.
-2. **Missing Fixed Patch Tags**: Upstream does not maintain static, immutable tags like `ubi8-8.0.2` or `redos8c-8.0` for historic patch releases.
-3. **Reproducibility**: CI/CD pipelines testing against specific RED OS patch releases lose access to target builds once upstream rotates tags.
+This project automatically tracks upstream patch builds and maps them into clear Docker Hub tags for easy deployment.
 
 ---
 
-## 🚀 Solution
+## 📦 Tracked Repositories and Tag Mappings
 
-This repository automates tracking and archiving of RED OS UBI images:
-- Reads the list of target upstream repositories from **`repositories.json`**.
-- Automatically scans `registry.red-soft.ru` for available tags on `ubi8/ubi`, `ubi7/ubi`, `redos8c/ubi`, and `redos7c/ubi`.
-- Groups tags by patch version (e.g., `8.0.2`, `8.0.3`, `7.3.6`, `8.0`, `7.3`).
-- Automatically identifies the **latest/newest build date** for each patch version.
-- Pulls the target build, verifies version details in `/etc/os-release` / `/etc/redhat-release`.
-- Tags and permanently archives the images under **`runalsh/redos-patch`**:
-  - `runalsh/redos-patch:ubi8-8.0.2`
-  - `runalsh/redos-patch:ubi8-8.0.3`
-  - `runalsh/redos-patch:ubi7-7.3.6`
-  - `runalsh/redos-patch:ubi7-7.3.7`
-  - `runalsh/redos-patch:redos8c-8.0`
-  - `runalsh/redos-patch:redos7c-7.3`
-
----
-
-## 📦 Monitored Repositories (`repositories.json`)
-
-The tracked upstream repositories and their target tag prefixes are configured in `repositories.json`:
-
-```json
-[
-  {
-    "upstream": "ubi8/ubi",
-    "tag_prefix": "ubi8"
-  },
-  {
-    "upstream": "ubi7/ubi",
-    "tag_prefix": "ubi7"
-  },
-  {
-    "upstream": "redos8c/ubi",
-    "tag_prefix": "redos8c"
-  },
-  {
-    "upstream": "redos7c/ubi",
-    "tag_prefix": "redos7c"
-  }
-]
-```
+| Upstream Repository | Docker Hub Tag Prefix | Example Tag |
+|---|---|---|
+| `ubi8/ubi` | `8` | `runalsh/redos-patch:8-8.0.2` |
+| `ubi7/ubi` | `7` | `runalsh/redos-patch:7-7.3.4` |
+| `redos8c/ubi` | `8c` | `runalsh/redos-patch:8c-8.0` |
+| `redos7c/ubi` | `7c` | `runalsh/redos-patch:7c-7.3` |
 
 ---
 
 ## 🛠 Quick Start
 
-### Pulling from Docker Hub
+### Using pre-built images from Docker Hub
 
 ```bash
-docker run --rm -it runalsh/redos-patch:ubi8-8.0.2 cat /etc/redhat-release
-docker run --rm -it runalsh/redos-patch:redos8c-8.0 cat /etc/redhat-release
+docker run --rm -it runalsh/redos-patch:8-8.0.2 cat /etc/os-release
+docker run --rm -it runalsh/redos-patch:7-7.3.4 cat /etc/os-release
 ```
 
-### Running Sync Locally
+### Local Sync
+
+To run the sync script locally:
 
 ```bash
 python3 sync.py
 ```
 
-To test locally without pushing:
-```bash
-PUSH_TO_DOCKERHUB=false python3 sync.py
-```
+---
+
+## 🔧 Environment Variables
+
+The `sync.py` script supports the following configuration environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `TEST_VERSION` | `true` | When set to `true`, verifies container functionality and validates `/etc/os-release` or `/etc/redhat-release`. |
+| `PUSH_TO_DOCKERHUB` | `false` | When set to `true`, automatically pushes synced images to Docker Hub (`runalsh/redos-patch:<tag>`). |
+| `CLEANUP_DOCKER_IMAGES` | `false` | When set to `true`, deletes local Docker images (`docker rmi`) after sync to conserve disk space. |
+| `SKIP_EXISTS_CHECK` | `false` | When set to `false`, checks if the image tag already exists on Docker Hub and skips sync if present. Set to `true` to force syncing all tags regardless of Docker Hub status. |
+| `ENABLE_TRIVY_SCAN` | `false` | When set to `true` (or when `trivy` binary is present), generates SPDX SBOM reports (`trivy-reports/sbom-<tag>.json`) and logs vulnerabilities to stdout without failing the sync pipeline (`--exit-code 0`). |
+
+---
+
+## 🛡 Security & Trivy Scanning
+
+During sync execution, images are scanned using [Trivy](https://github.com/aquasecurity/trivy):
+- **SBOM Generation**: Exported in SPDX-JSON format (`trivy-reports/sbom-<tag>.json`) and saved to GitHub Actions Job Artifacts (`redos-sbom-reports`).
+- **Vulnerability Logging**: Vulnerabilities (UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL) are logged to build stdout. Scans execute with `--exit-code 0`, ensuring pipeline continuity regardless of identified CVEs.
 
 ---
 
@@ -87,16 +69,16 @@ PUSH_TO_DOCKERHUB=false python3 sync.py
 ```text
 .
 ├── .github/workflows/
-│   └── sync.yml        # Daily GitHub Actions workflow (04:00 UTC) to fetch and archive new patch builds
-├── repositories.json   # Configuration file with upstream repositories to monitor
-├── sync.py             # Python script for querying registry.red-soft.ru, grouping, verifying, and pushing
-└── README.md           # Documentation
+│   └── sync.yml            # Automated CI pipeline for syncing, testing, scanning, and pushing to Docker Hub
+├── sync.py                  # Sync script for fetching tags, scanning via Trivy, verifying, and pushing
+├── repositories.json        # Tracked upstream repositories configuration
+└── README.md                # Project documentation
 ```
 
 ---
 
 ## 🔐 GitHub Actions Secrets
 
-Required secrets in GitHub Secrets:
+The CI workflow requires the following secrets in GitHub Secrets:
 - `DOCKERHUB_USERNAME`: Your Docker Hub username (`runalsh`)
-- `DOCKERHUB_TOKEN`: Personal Access Token Docker Hub
+- `DOCKERHUB_TOKEN`: Docker Hub Personal Access Token
