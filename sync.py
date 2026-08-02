@@ -118,11 +118,9 @@ def main():
                     print(f"WARNING: Exact version string {ver} not explicitly matched in os-release text, but build verified.")
 
             if enable_trivy:
-                print(f"4. Generating Trivy SBOM and scanning vulnerabilities for {full_target_image}...")
+                print(f"4. Generating Trivy SBOM and vulnerability files (silent console)...")
                 run(f"trivy image --format spdx-json --output trivy-reports/sbom-{target_tag}.json {full_target_image}", check=False)
-                print(f"--- Trivy Vulnerability Report for {full_target_image} ---")
-                run(f"trivy image --exit-code 0 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL {full_target_image}", check=False)
-                print(f"--------------------------------------------------------")
+                run(f"trivy image --format json --output trivy-reports/vulnerabilities-{target_tag}.json {full_target_image}", check=False)
 
             if needs_dockerhub_push or push_to_hub:
                 print(f"5. Pushing to Docker Hub: {full_target_image}")
