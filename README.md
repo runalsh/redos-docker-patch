@@ -14,12 +14,12 @@ This project automatically tracks upstream patch builds and maps them into clear
 
 ## 📦 Available Images and Registries
 
-| Upstream Repository | Tag Prefix | Docker Hub Image Link | GHCR Image Link |
+| Upstream Repository | Tag Prefix | Docker Hub Image Link | GHCR Package Link |
 |---|---|---|---|
-| `ubi8/ubi` | `8` | [`runalsh/redos-patch:8-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:8-<version>`](https://github.com/runalsh/redos-docker-patch/pkgs/container/redos-patch) |
-| `ubi7/ubi` | `7` | [`runalsh/redos-patch:7-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:7-<version>`](https://github.com/runalsh/redos-docker-patch/pkgs/container/redos-patch) |
-| `redos8c/ubi` | `8c` | [`runalsh/redos-patch:8c-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:8c-<version>`](https://github.com/runalsh/redos-docker-patch/pkgs/container/redos-patch) |
-| `redos7c/ubi` | `7c` | [`runalsh/redos-patch:7c-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:7c-<version>`](https://github.com/runalsh/redos-docker-patch/pkgs/container/redos-patch) |
+| `ubi8/ubi` | `8` | [`runalsh/redos-patch:8-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:8-<version>`](https://github.com/users/runalsh/packages/container/package/redos-patch) |
+| `ubi7/ubi` | `7` | [`runalsh/redos-patch:7-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:7-<version>`](https://github.com/users/runalsh/packages/container/package/redos-patch) |
+| `redos8c/ubi` | `8c` | [`runalsh/redos-patch:8c-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:8c-<version>`](https://github.com/users/runalsh/packages/container/package/redos-patch) |
+| `redos7c/ubi` | `7c` | [`runalsh/redos-patch:7c-<version>`](https://hub.docker.com/r/runalsh/redos-patch/tags) | [`ghcr.io/runalsh/redos-patch:7c-<version>`](https://github.com/users/runalsh/packages/container/package/redos-patch) |
 
 ---
 
