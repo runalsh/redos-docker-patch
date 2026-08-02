@@ -81,15 +81,26 @@ def main():
 
             print(f"\n--- Processing {target_tag} ---")
 
-            if not skip_exists_check:
-                print(f"Checking if {full_target_image} or {full_ghcr_image} already exists...")
-                check_cmd = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || docker manifest inspect {full_ghcr_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
-                if subprocess.run(check_cmd, shell=True).returncode == 0:
-                    print(f"Tag {target_tag} already exists. Skipping!")
-                    continue
-                print(f"Tag {target_tag} not found. Proceeding...")
+            needs_dockerhub_push = False
+            needs_ghcr_push = False
+
+            if skip_exists_check:
+                if push_to_hub: needs_dockerhub_push = True
+                if push_to_ghcr: needs_ghcr_push = True
             else:
-                print(f"SKIP_EXISTS_CHECK is 'true'. Forcing sync for {target_tag}...")
+                if push_to_hub:
+                    check_hub = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
+                    if subprocess.run(check_hub, shell=True).returncode != 0:
+                        needs_dockerhub_push = True
+                if push_to_ghcr:
+                    check_ghcr = f"docker manifest inspect {full_ghcr_image} >/dev/null 2>&1"
+                    if subprocess.run(check_ghcr, shell=True).returncode != 0:
+                        needs_ghcr_push = True
+
+                if not needs_dockerhub_push and not needs_ghcr_push:
+                    if push_to_hub or push_to_ghcr:
+                        print(f"Tag {target_tag} already exists on all enabled registries. Skipping!")
+                        continue
 
             print(f"1. Pulling upstream: {full_upstream_image}")
             run(f"docker pull {full_upstream_image}")
@@ -113,16 +124,16 @@ def main():
                 run(f"trivy image --exit-code 0 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL {full_target_image}", check=False)
                 print(f"--------------------------------------------------------")
 
-            if push_to_hub:
+            if needs_dockerhub_push or push_to_hub:
                 print(f"5. Pushing to Docker Hub: {full_target_image}")
-                run(f"docker push {full_target_image}")
+                run(f"docker push {full_target_image}", check=False)
             else:
                 print(f"5. Skipping Docker Hub push")
 
-            if push_to_ghcr:
+            if needs_ghcr_push or push_to_ghcr:
                 print(f"6. Pushing to GHCR: {full_ghcr_image}")
                 run(f"docker tag {full_target_image} {full_ghcr_image}")
-                run(f"docker push {full_ghcr_image}")
+                run(f"docker push {full_ghcr_image}", check=False)
                 if cleanup_docker_images:
                     run(f"docker rmi -f {full_ghcr_image}", check=False)
             else:
