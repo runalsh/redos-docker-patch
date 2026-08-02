@@ -33,6 +33,7 @@ def run(cmd, check=True):
 def main():
     repos = load_repositories(CONFIG_FILE)
     push_to_hub = os.getenv("PUSH_TO_DOCKERHUB", "false").lower() == "true"
+    push_to_ghcr = os.getenv("PUSH_TO_GHCR", "false").lower() == "true"
     test_version = os.getenv("TEST_VERSION", "true").lower() == "true"
     skip_exists_check = os.getenv("SKIP_EXISTS_CHECK", "true").lower() == "true"
     cleanup_docker_images = os.getenv("CLEANUP_DOCKER_IMAGES", "false").lower() == "true"
@@ -75,19 +76,20 @@ def main():
         for ver, info in sorted(patch_groups.items()):
             target_tag = f"{tag_prefix}-{ver}"
             full_target_image = f"{TARGET_REPO}:{target_tag}"
+            full_ghcr_image = f"ghcr.io/{TARGET_REPO.lower()}:{target_tag}"
             full_upstream_image = f"registry.red-soft.ru/{upstream_repo}:{info['full_tag']}"
 
             print(f"\n--- Processing {target_tag} ---")
 
             if not skip_exists_check:
-                print(f"Checking if {full_target_image} already exists on Docker Hub...")
-                check_cmd = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
+                print(f"Checking if {full_target_image} or {full_ghcr_image} already exists...")
+                check_cmd = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || docker manifest inspect {full_ghcr_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
                 if subprocess.run(check_cmd, shell=True).returncode == 0:
-                    print(f"Tag {full_target_image} already exists on Docker Hub. Skipping!")
+                    print(f"Tag {target_tag} already exists. Skipping!")
                     continue
-                print(f"Tag {full_target_image} not found on Docker Hub. Proceeding...")
+                print(f"Tag {target_tag} not found. Proceeding...")
             else:
-                print(f"SKIP_EXISTS_CHECK is 'true'. Forcing sync for {full_target_image}...")
+                print(f"SKIP_EXISTS_CHECK is 'true'. Forcing sync for {target_tag}...")
 
             print(f"1. Pulling upstream: {full_upstream_image}")
             run(f"docker pull {full_upstream_image}")
@@ -115,10 +117,19 @@ def main():
                 print(f"5. Pushing to Docker Hub: {full_target_image}")
                 run(f"docker push {full_target_image}")
             else:
-                print(f"5. Skipping push (PUSH_TO_DOCKERHUB is not true)")
+                print(f"5. Skipping Docker Hub push")
+
+            if push_to_ghcr:
+                print(f"6. Pushing to GHCR: {full_ghcr_image}")
+                run(f"docker tag {full_target_image} {full_ghcr_image}")
+                run(f"docker push {full_ghcr_image}")
+                if cleanup_docker_images:
+                    run(f"docker rmi -f {full_ghcr_image}", check=False)
+            else:
+                print(f"6. Skipping GHCR push")
 
             if cleanup_docker_images:
-                print(f"6. Removing local images to save disk space...")
+                print(f"7. Removing local images to save disk space...")
                 run(f"docker rmi -f {full_upstream_image} {full_target_image}", check=False)
 
     print("\nAll RED OS repositories processed successfully!")
