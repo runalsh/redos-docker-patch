@@ -34,19 +34,30 @@ jobs:
           python-version: '3.x'
 
       # registry.red-soft.ru chain is signed by the Russian Trusted Root/Sub CA
-      # (Mintsifry), absent from stock trust stores. Install it before any TLS use.
-      - name: Install Russian Trusted CA for RED OS registry
+      # (GOST 2025, Mintsifry). GOST certs are unusable by OpenSSL/Python/Go,
+      # so the CA bundle path is dead there. Declare the registry insecure:
+      # python gets REGISTRY_INSECURE_TLS, dockerd gets insecure-registries.
+      - name: Mark registry as insecure (dockerd + sync.py)
         run: |
-          chmod +x scripts/install-redos-ca.sh
-          sudo bash scripts/install-redos-ca.sh
-          sudo chown -R "$(id -u):$(id -g)" certs
-          grep -c 'BEGIN CERTIFICATE' certs/redos-ca-bundle.pem
-          ls -l certs
-
-      - name: Restart Docker daemon to reload system CA store
-        run: |
+          sudo python3 - <<'PY'
+          import json, os
+          path = "/etc/docker/daemon.json"
+          cfg = {}
+          if os.path.exists(path):
+              with open(path) as fh:
+                  try:
+                      cfg = json.load(fh)
+                  except ValueError:
+                      cfg = {}
+          insecure = set(cfg.get("insecure-registries") or [])
+          insecure.add("registry.red-soft.ru")
+          cfg["insecure-registries"] = sorted(insecure)
+          with open(path, "w") as fh:
+              json.dump(cfg, fh, indent=2)
+          print(open(path).read())
+          PY
           sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
-          docker info >/dev/null 2>&1 || echo "WARN: docker info failed after restart"
+          docker info 2>/dev/null | grep -A2 -i "insecure" || echo "WARN: docker info shows no insecure registries"
 
       - name: Install Trivy
         run: |
@@ -85,7 +96,9 @@ jobs:
           ENABLE_TRIVY_SCAN: 'true'
           FAIL_ON_ERROR: 'true'
           REGISTRY_HOST: registry.red-soft.ru
-          REGISTRY_CA_FILE: certs/redos-ca-bundle.pem
+          # GOST-signed chain cannot be validated by OpenSSL/Python; skip verify.
+          REGISTRY_INSECURE_TLS: 'true'
+          # CA file intentionally unset in insecure mode
           # Optional: only needed if the upstream registry requires auth
           REGISTRY_USERNAME: ${{ secrets.REDOS_REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REDOS_REGISTRY_PASSWORD }}

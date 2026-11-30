@@ -39,7 +39,19 @@ bash scripts/install-redos-ca.sh
 export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
 ```
 
-`REGISTRY_INSECURE_TLS=true` exists as a last resort only: it disables certificate verification entirely and prints a loud warning.
+## CI (GitHub Actions)
+
+CI runners cannot use the GOST-signed chain: `scripts/install-redos-ca.sh` downloads GOST 2025 certs from `gu-st.ru`, which OpenSSL/Python/Go cannot load. So the workflow declares `registry.red-soft.ru` insecure instead:
+
+- dockerd: `insecure-registries: ["registry.red-soft.ru"]` merged into `/etc/docker/daemon.json` (runner-local, ephemeral);
+- `sync.py`: `REGISTRY_INSECURE_TLS=true` (certificate verification disabled, loud warning printed).
+
+```bash
+scripts/install-redos-ca.sh
+export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
+```
+
+`REGISTRY_INSECURE_TLS=true` disables certificate verification entirely and prints a loud warning. Prefer the CA bundle for local runs; note the GOST limitation above.
 
 ---
 
@@ -102,7 +114,7 @@ The `sync.py` script supports the following configuration environment variables:
 | `ENABLE_TRIVY_SCAN` | `false` | When set to `true` (or when `trivy` binary is present), generates SPDX SBOM reports (`trivy-reports/sbom-<tag>.json`) and logs vulnerabilities to stdout without failing the sync pipeline (`--exit-code 0`). |
 | `REGISTRY_HOST` | `registry.red-soft.ru` | Upstream registry host, `host:port` accepted. |
 | `REGISTRY_CA_FILE` | unset | Extra CA bundle(s) to trust; comma or path-separator separated. `./certs/*.pem` is loaded automatically. |
-| `REGISTRY_INSECURE_TLS` | `false` | Last resort: disables TLS verification for the upstream registry (prints a warning). Prefer the CA bundle. |
+| `REGISTRY_INSECURE_TLS` | `false` (CI: `true`) | Disables TLS verification for the upstream registry (prints a warning). Required on GitHub Actions because the GOST chain is unloadable. |
 | `REGISTRY_CA_PIN` | `true` | If trust fails, pin the certificate chain served by the registry (verification stays on, bytes pinned). |
 | `REGISTRY_CA_BUNDLE` | `certs/redos-ca-bundle.pem` | Path where the pinned bundle is written by `sync.py`. |
 | `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` | unset | Only needed if the upstream registry requires authentication. |
@@ -125,7 +137,7 @@ During sync execution, images are scanned using [Trivy](https://github.com/aquas
 ```text
 .
 ├── .github/workflows/
-│   └── sync.yml            # Automated CI pipeline: CA install, sync, test, scan, push
+│   └── sync.yml            # Automated CI: insecure-registries + sync, test, scan, push
 ├── certs/                  # Generated CA bundle (gitignored)
 ├── scripts/
 │   └── install-redos-ca.sh # Installs Russian Trusted CA / pins served chain
