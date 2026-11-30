@@ -12,6 +12,36 @@ This project automatically tracks upstream patch builds and maps them into clear
 
 ---
 
+## 🔐 TLS trust for `registry.red-soft.ru`
+
+`registry.red-soft.ru` serves a certificate chain signed by the **Russian Trusted Root / Sub CA** (Mintsifry). That CA is absent from stock trust stores (Ubuntu, Alpine, Python `certifi`), so plain `urllib` / `docker pull` fail with:
+
+```text
+CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate (_ssl.c:1147)
+```
+
+Fix: `scripts/install-redos-ca.sh`
+
+- downloads the official CA archives from the Gosuslugi portal (`gu-st.ru`);
+- writes a PEM bundle to `certs/redos-ca-bundle.pem` (loaded by `sync.py` via `REGISTRY_CA_FILE`);
+- with `INSTALL_SYSTEM=1` as root, installs the bundle into the system trust store and runs `update-ca-certificates`, so `dockerd` and `curl` trust the registry too.
+
+If `gu-st.ru` is unreachable (geo-blocking, outages), the script pins the chain served by the registry itself, so the sync still proceeds with a verified pinned anchor.
+
+```bash
+# CI / root shell
+INSTALL_SYSTEM=1 sudo -E bash scripts/install-redos-ca.sh
+sudo systemctl restart docker  # dockerd caches the system CA pool per process
+
+# local run without root
+bash scripts/install-redos-ca.sh
+export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
+```
+
+`REGISTRY_INSECURE_TLS=true` exists as a last resort only: it disables certificate verification entirely and prints a loud warning.
+
+---
+
 ## 📦 Available Images and Registries
 
 | Upstream Repository | Tag Prefix | Docker Hub Image Link | GHCR Package Link |
@@ -44,7 +74,15 @@ docker run --rm -it ghcr.io/runalsh/redos-patch:7-7.3.4 cat /etc/os-release
 To run the sync script locally:
 
 ```bash
+bash scripts/install-redos-ca.sh
+export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
 python3 sync.py
+```
+
+Run the regression tests (TLS trust, registry auth, tag pagination, patch grouping):
+
+```bash
+python3 tests/test_sync_tls.py
 ```
 
 ---
@@ -61,6 +99,13 @@ The `sync.py` script supports the following configuration environment variables:
 | `CLEANUP_DOCKER_IMAGES` | `false` | When set to `true`, deletes local Docker images (`docker rmi`) after sync to conserve disk space. |
 | `SKIP_EXISTS_CHECK` | `true` | When set to `true`, forces syncing all tags regardless of remote registry status. Set to `false` to enable checking and skipping existing tags. |
 | `ENABLE_TRIVY_SCAN` | `false` | When set to `true` (or when `trivy` binary is present), generates SPDX SBOM reports (`trivy-reports/sbom-<tag>.json`) and logs vulnerabilities to stdout without failing the sync pipeline (`--exit-code 0`). |
+| `REGISTRY_HOST` | `registry.red-soft.ru` | Upstream registry host, `host:port` accepted. |
+| `REGISTRY_CA_FILE` | unset | Extra CA bundle(s) to trust; comma or path-separator separated. `./certs/*.pem` is loaded automatically. |
+| `REGISTRY_INSECURE_TLS` | `false` | Last resort: disables TLS verification for the upstream registry (prints a warning). Prefer the CA bundle. |
+| `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` | unset | Only needed if the upstream registry requires authentication. |
+| `FAIL_ON_ERROR` | `true` | Exit non-zero and list every failed repo/tag instead of reporting success after partial failure. |
+| `HTTP_RETRIES` / `HTTP_TIMEOUT` | `3` / `30` | Retry count and per-request timeout (seconds) for registry API calls. |
+| `TARGET_REPO` | `runalsh/redos-patch` | Target Docker Hub / GHCR repository. |
 
 ---
 
@@ -77,7 +122,12 @@ During sync execution, images are scanned using [Trivy](https://github.com/aquas
 ```text
 .
 ├── .github/workflows/
-│   └── sync.yml            # Automated CI pipeline for syncing, testing, scanning, and pushing to Docker Hub & GHCR
+│   └── sync.yml            # Automated CI pipeline: CA install, sync, test, scan, push
+├── certs/                  # Generated CA bundle (gitignored)
+├── scripts/
+│   └── install-redos-ca.sh # Installs Russian Trusted CA / pins served chain
+├── tests/
+│   └── test_sync_tls.py    # TLS trust, token auth, pagination, grouping tests
 ├── sync.py                  # Sync script for fetching tags, scanning via Trivy, verifying, and pushing
 ├── repositories.json        # Tracked upstream repositories configuration
 └── README.md                # Project documentation
@@ -91,3 +141,4 @@ The CI workflow requires the following secrets in GitHub Secrets:
 - `DOCKERHUB_USERNAME`: Your Docker Hub username (`runalsh`)
 - `DOCKERHUB_TOKEN`: Docker Hub Personal Access Token
 - `${{ secrets.GITHUB_TOKEN }}`: Automatically provided by GitHub for GHCR publishing
+- `REDOS_REGISTRY_USERNAME` / `REDOS_REGISTRY_PASSWORD` (optional): only if `registry.red-soft.ru` requires authentication

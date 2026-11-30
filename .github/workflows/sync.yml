@@ -33,6 +33,35 @@ jobs:
         with:
           python-version: '3.x'
 
+      # registry.red-soft.ru chain is signed by the Russian Trusted Root/Sub CA
+      # (Mintsifry), absent from stock trust stores. Install it before any TLS use.
+      - name: Install Russian Trusted CA for RED OS registry
+        run: |
+          chmod +x scripts/install-redos-ca.sh
+          INSTALL_SYSTEM=1 REGISTRY_HOST=registry.red-soft.ru sudo -E bash scripts/install-redos-ca.sh
+          sudo chown -R "$(id -u):$(id -g)" certs
+          ls -l certs
+
+      - name: Restart Docker daemon to reload system CA store
+        run: |
+          sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
+          docker info >/dev/null 2>&1 || echo "WARN: docker info failed after restart"
+
+      - name: Verify TLS to registry.red-soft.ru
+        run: |
+          python3 - <<'PY'
+          import ssl, sys, urllib.error, urllib.request
+          ctx = ssl.create_default_context()
+          try:
+              with urllib.request.urlopen("https://registry.red-soft.ru/v2/", context=ctx, timeout=30) as r:
+                  print(f"TLS OK, HTTP {r.status}")
+          except urllib.error.HTTPError as exc:
+              print(f"TLS OK, HTTP {exc.code}")
+          except Exception as exc:  # noqa: BLE001
+              print(f"TLS check failed: {exc}")
+              sys.exit(1)
+          PY
+
       - name: Install Trivy
         run: |
           sudo apt-get update -qq
@@ -57,6 +86,9 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Run sync regression tests
+        run: python3 tests/test_sync_tls.py
+
       - name: Sync and push latest patch builds
         env:
           TEST_VERSION: 'true'
@@ -65,6 +97,12 @@ jobs:
           CLEANUP_DOCKER_IMAGES: 'true'
           SKIP_EXISTS_CHECK: ${{ inputs.skip_exists_check || 'true' }}
           ENABLE_TRIVY_SCAN: 'true'
+          FAIL_ON_ERROR: 'true'
+          REGISTRY_HOST: registry.red-soft.ru
+          REGISTRY_CA_FILE: certs/redos-ca-bundle.pem
+          # Optional: only needed if the upstream registry requires auth
+          REGISTRY_USERNAME: ${{ secrets.REDOS_REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REDOS_REGISTRY_PASSWORD }}
         run: python3 sync.py
 
       - name: Upload Trivy SBOM Artifacts

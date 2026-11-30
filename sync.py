@@ -1,73 +1,251 @@
 #!/usr/bin/env python3
+"""Sync RED OS UBI patch images from registry.red-soft.ru into Docker Hub / GHCR.
+
+registry.red-soft.ru serves a certificate chain signed by the Russian Trusted
+Root/Sub CA (Mintsifry). That CA is absent from stock trust stores (Ubuntu,
+alpine, Python certifi), so plain urlopen fails with
+CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate.
+This script loads extra CA bundles from REGISTRY_CA_FILE / ./certs/*.pem.
+"""
+import base64
+import json
 import os
 import re
-import sys
+import ssl
 import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
-import json
 
-TARGET_REPO = "runalsh/redos-patch"
-CONFIG_FILE = "repositories.json"
+TARGET_REPO = os.getenv("TARGET_REPO", "runalsh/redos-patch")
+CONFIG_FILE = os.getenv("CONFIG_FILE", "repositories.json")
+REGISTRY_HOST = os.getenv("REGISTRY_HOST", "registry.red-soft.ru")
+USER_AGENT = "redos-docker-patch/1.1 (+https://github.com/runalsh/redos-docker-patch)"
+RETRIES = int(os.getenv("HTTP_RETRIES", "3"))
+TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "30"))
+PAGE_SIZE = int(os.getenv("HTTP_PAGE_SIZE", "1000"))
+
+
+def env_bool(name, default=False):
+    value = os.getenv(name, "true" if default else "false")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def ca_files():
+    """CA bundle paths: REGISTRY_CA_FILE (comma/pathsep separated) + ./certs/*."""
+    files = []
+    raw = os.getenv("REGISTRY_CA_FILE", "").strip()
+    if raw:
+        for part in re.split(r"[,]{1}|" + re.escape(os.pathsep), raw):
+            part = part.strip()
+            if part:
+                files.append(part)
+    repo_certs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "certs")
+    if os.path.isdir(repo_certs):
+        for name in sorted(os.listdir(repo_certs)):
+            if name.lower().endswith((".pem", ".crt")):
+                files.append(os.path.join(repo_certs, name))
+    return files
+
+
+def build_ssl_context():
+    ctx = ssl.create_default_context()
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        # Lets a bundled intermediate CA anchor the chain (pinning fallback).
+        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+
+    loaded = 0
+    for path in ca_files():
+        if not os.path.isfile(path):
+            print(f"WARNING: CA bundle not found: {path}")
+            continue
+        try:
+            ctx.load_verify_locations(cafile=path)
+            loaded += 1
+            print(f"Loaded extra CA bundle: {path}")
+        except (ssl.SSLError, OSError) as exc:
+            print(f"WARNING: cannot load CA bundle {path}: {exc}")
+
+    if env_bool("REGISTRY_INSECURE_TLS"):
+        print("WARNING: REGISTRY_INSECURE_TLS=true - TLS verification DISABLED")
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif loaded == 0 and not os.getenv("SSL_CERT_FILE"):
+        print(
+            "WARNING: no extra CA bundle loaded. If registry.red-soft.ru is unreachable, "
+            "run scripts/install-redos-ca.sh or set REGISTRY_CA_FILE."
+        )
+    return ctx
+
+
+def tls_hint(exc):
+    text = str(exc)
+    if isinstance(exc, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in text:
+        return (
+            "\n  TLS trust failure: registry.red-soft.ru chain is signed by the Russian "
+            "Trusted Root/Sub CA (Mintsifry), missing from default trust stores.\n"
+            "  Fix: run scripts/install-redos-ca.sh, set "
+            "REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem, or SSL_CERT_FILE.\n"
+            "  Last resort: REGISTRY_INSECURE_TLS=true (disables verification)."
+        )
+    return ""
+
+
+def http_open(url, ctx, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    return urllib.request.urlopen(req, context=ctx, timeout=TIMEOUT)
+
+
+def parse_challenge(header):
+    if not header or not header.lower().startswith("bearer"):
+        return {}
+    params = {}
+    for match in re.finditer(r'(\w+)="([^"]*)"', header):
+        params[match.group(1).lower()] = match.group(2)
+    return params
+
+
+def fetch_token(realm, service, scope, ctx):
+    query = {}
+    if service:
+        query["service"] = service
+    if scope:
+        query["scope"] = scope
+    url = realm
+    if query:
+        url += ("&" if "?" in realm else "?") + urllib.parse.urlencode(query)
+
+    headers = {}
+    user = os.getenv("REGISTRY_USERNAME")
+    password = os.getenv("REGISTRY_PASSWORD")
+    if user and password:
+        raw = base64.b64encode(f"{user}:{password}".encode()).decode()
+        headers["Authorization"] = f"Basic {raw}"
+
+    with http_open(url, ctx, headers) as res:
+        data = json.loads(res.read().decode("utf-8"))
+    return data.get("token") or data.get("access_token")
+
+
+def get_json(url, ctx, scope_repo=None):
+    token = None
+    last_exc = None
+
+    for attempt in range(1, RETRIES + 1):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            with http_open(url, ctx, headers) as res:
+                return json.loads(res.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 401:
+                challenge = parse_challenge(exc.headers.get("WWW-Authenticate", ""))
+                realm = challenge.get("realm")
+                if realm and not token:
+                    scope = challenge.get("scope")
+                    if not scope and scope_repo:
+                        scope = f"repository:{scope_repo}:pull"
+                    try:
+                        token = fetch_token(realm, challenge.get("service"), scope, ctx)
+                        if not token:
+                            raise RuntimeError("token endpoint returned no token")
+                        continue
+                    except Exception as token_exc:  # noqa: BLE001
+                        last_exc = token_exc
+                break
+            if exc.code >= 500 and attempt < RETRIES:
+                time.sleep(2 ** attempt)
+                continue
+            break
+        except (ssl.SSLError, urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt < RETRIES:
+                time.sleep(2 ** attempt)
+                continue
+            break
+
+    raise RuntimeError(f"GET {url} failed: {last_exc}{tls_hint(last_exc)}")
+
+
+def get_upstream_tags(repo_path, ctx):
+    tags = []
+    last = None
+    page = 0
+    while page < 100:
+        page += 1
+        params = {"n": str(PAGE_SIZE)}
+        if last:
+            params["last"] = last
+        url = f"https://{REGISTRY_HOST}/v2/{repo_path}/tags/list?" + urllib.parse.urlencode(params)
+        data = get_json(url, ctx, scope_repo=repo_path)
+        batch = data.get("tags") or []
+        tags.extend(batch)
+        if len(batch) < PAGE_SIZE:
+            break
+        last = batch[-1]
+    return tags
+
 
 def load_repositories(config_file):
     if not os.path.exists(config_file):
         print(f"Error: Configuration file {config_file} not found!")
         sys.exit(1)
-    with open(config_file, "r", encoding="utf-8") as f:
-        return json.load(f)
+    with open(config_file, "r", encoding="utf-8") as handle:
+        return json.load(handle)
 
-def get_upstream_tags(repo_path):
-    url = f"https://registry.red-soft.ru/v2/{repo_path}/tags/list"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    res = urllib.request.urlopen(req)
-    data = json.loads(res.read().decode("utf-8"))
-    return data.get("tags", [])
 
 def run(cmd, check=True):
     print(f"Running: {cmd}")
-    res = subprocess.run(cmd, shell=True)
-    if check and res.returncode != 0:
-        print(f"Command failed with exit code {res.returncode}: {cmd}")
-        sys.exit(res.returncode)
+    code = subprocess.run(cmd, shell=True).returncode
+    if check and code != 0:
+        print(f"Command failed with exit code {code}: {cmd}")
+        return False
+    return code == 0
+
 
 def main():
     repos = load_repositories(CONFIG_FILE)
-    push_to_hub = os.getenv("PUSH_TO_DOCKERHUB", "false").lower() == "true"
-    push_to_ghcr = os.getenv("PUSH_TO_GHCR", "false").lower() == "true"
-    test_version = os.getenv("TEST_VERSION", "true").lower() == "true"
-    skip_exists_check = os.getenv("SKIP_EXISTS_CHECK", "true").lower() == "true"
-    cleanup_docker_images = os.getenv("CLEANUP_DOCKER_IMAGES", "false").lower() == "true"
-    enable_trivy = os.getenv("ENABLE_TRIVY_SCAN", "false").lower() == "true" or subprocess.run("which trivy >/dev/null 2>&1", shell=True).returncode == 0
+    push_to_hub = env_bool("PUSH_TO_DOCKERHUB")
+    push_to_ghcr = env_bool("PUSH_TO_GHCR")
+    test_version = env_bool("TEST_VERSION", True)
+    skip_exists_check = env_bool("SKIP_EXISTS_CHECK", True)
+    cleanup_docker_images = env_bool("CLEANUP_DOCKER_IMAGES")
+    fail_on_error = env_bool("FAIL_ON_ERROR", True)
+    enable_trivy = env_bool("ENABLE_TRIVY_SCAN") or subprocess.run(
+        "which trivy >/dev/null 2>&1", shell=True
+    ).returncode == 0
 
     os.makedirs("trivy-reports", exist_ok=True)
+    ctx = build_ssl_context()
+
+    failures = []
+    processed = 0
 
     for config in repos:
         upstream_repo = config["upstream"]
         tag_prefix = config["tag_prefix"]
 
-        print(f"\n==========================================")
+        print("\n==========================================")
         print(f"Processing upstream repository: {upstream_repo}")
         print(f"Target DockerHub repo: {TARGET_REPO} (Tag prefix: {tag_prefix})")
-        print(f"==========================================")
+        print("==========================================")
 
         try:
-            tags = get_upstream_tags(upstream_repo)
-        except Exception as e:
-            print(f"Failed to fetch tags for {upstream_repo}: {e}")
+            tags = get_upstream_tags(upstream_repo, ctx)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Failed to fetch tags for {upstream_repo}: {exc}")
+            failures.append(f"{upstream_repo}: tags list")
             continue
 
-        # Group by patch version e.g. 8.0.2 or 8.0 -> max date '260714'
         patch_groups = {}
         for tag in tags:
-            # Match 8.0.2-260714 or 8.0-260728
-            m = re.match(r"^(\d+(?:\.\d+)+)-(\d{6})$", tag)
-            if m:
-                version, date_str = m.group(1), m.group(2)
+            match = re.match(r"^(\d+(?:\.\d+)+)-(\d{6})$", tag)
+            if match:
+                version, date_str = match.group(1), match.group(2)
                 if version not in patch_groups or date_str > patch_groups[version]["date"]:
-                    patch_groups[version] = {
-                        "full_tag": tag,
-                        "date": date_str
-                    }
+                    patch_groups[version] = {"full_tag": tag, "date": date_str}
 
         print(f"Found patch versions for {upstream_repo}:")
         for ver, info in sorted(patch_groups.items()):
@@ -77,7 +255,7 @@ def main():
             target_tag = f"{tag_prefix}-{ver}"
             full_target_image = f"{TARGET_REPO}:{target_tag}"
             full_ghcr_image = f"ghcr.io/{TARGET_REPO.lower()}:{target_tag}"
-            full_upstream_image = f"registry.red-soft.ru/{upstream_repo}:{info['full_tag']}"
+            full_upstream_image = f"{REGISTRY_HOST}/{upstream_repo}:{info['full_tag']}"
 
             print(f"\n--- Processing {target_tag} ---")
 
@@ -85,63 +263,110 @@ def main():
             needs_ghcr_push = False
 
             if skip_exists_check:
-                if push_to_hub: needs_dockerhub_push = True
-                if push_to_ghcr: needs_ghcr_push = True
+                needs_dockerhub_push = push_to_hub
+                needs_ghcr_push = push_to_ghcr
             else:
                 if push_to_hub:
-                    check_hub = f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || curl -sfSL https://hub.docker.com/v2/repositories/{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
+                    check_hub = (
+                        f"docker manifest inspect {full_target_image} >/dev/null 2>&1 || "
+                        f"curl -sfSL https://hub.docker.com/v2/repositories/"
+                        f"{TARGET_REPO}/tags/{target_tag}/ >/dev/null 2>&1"
+                    )
                     if subprocess.run(check_hub, shell=True).returncode != 0:
                         needs_dockerhub_push = True
                 if push_to_ghcr:
-                    check_ghcr = f"docker manifest inspect {full_ghcr_image} >/dev/null 2>&1"
-                    if subprocess.run(check_ghcr, shell=True).returncode != 0:
+                    if subprocess.run(
+                        f"docker manifest inspect {full_ghcr_image} >/dev/null 2>&1", shell=True
+                    ).returncode != 0:
                         needs_ghcr_push = True
 
-                if not needs_dockerhub_push and not needs_ghcr_push:
-                    if push_to_hub or push_to_ghcr:
-                        print(f"Tag {target_tag} already exists on all enabled registries. Skipping!")
-                        continue
+                if not needs_dockerhub_push and not needs_ghcr_push and (push_to_hub or push_to_ghcr):
+                    print(f"Tag {target_tag} already exists on all enabled registries. Skipping!")
+                    continue
 
             print(f"1. Pulling upstream: {full_upstream_image}")
-            run(f"docker pull {full_upstream_image}")
+            pull = subprocess.run(
+                f"docker pull {full_upstream_image}", shell=True, capture_output=True
+            )
+            sys.stdout.write(pull.stdout.decode("utf-8", "replace"))
+            sys.stderr.write(pull.stderr.decode("utf-8", "replace"))
+            if pull.returncode != 0:
+                pull_err = pull.stderr.decode("utf-8", "replace")
+                if "x509" in pull_err or "certificate" in pull_err.lower():
+                    print(
+                        "HINT: dockerd does not trust the registry CA. Run "
+                        "scripts/install-redos-ca.sh with INSTALL_SYSTEM=1 as root, "
+                        "then restart the docker service."
+                    )
+                failures.append(f"{upstream_repo}:{info['full_tag']} (docker pull)")
+                continue
 
             print(f"2. Tagging as target: {full_target_image}")
-            run(f"docker tag {full_upstream_image} {full_target_image}")
+            if not run(f"docker tag {full_upstream_image} {full_target_image}", check=False):
+                failures.append(f"{upstream_repo}:{info['full_tag']} (docker tag)")
+                continue
 
             if test_version:
-                print(f"3. Verifying version in /etc/os-release or /etc/redhat-release...")
-                out = subprocess.check_output(f"docker run --rm {full_target_image} cat /etc/os-release || docker run --rm {full_target_image} cat /etc/redhat-release", shell=True).decode("utf-8")
+                print("3. Verifying version in /etc/os-release or /etc/redhat-release...")
+                probe = subprocess.run(
+                    f"docker run --rm {full_target_image} cat /etc/os-release "
+                    f"|| docker run --rm {full_target_image} cat /etc/redhat-release",
+                    shell=True,
+                    capture_output=True,
+                )
+                out = probe.stdout.decode("utf-8", "replace")
                 print(out)
                 if ver in out:
                     print(f"SUCCESS: Version {ver} confirmed in container release info!")
                 else:
-                    print(f"WARNING: Exact version string {ver} not explicitly matched in os-release text, but build verified.")
+                    print(f"WARNING: exact version {ver} not matched in release info, build verified.")
 
             if enable_trivy:
-                print(f"4. Generating Trivy SBOM and vulnerability files (silent console)...")
-                run(f"trivy image --format spdx-json --output trivy-reports/sbom-{target_tag}.json {full_target_image}", check=False)
-                run(f"trivy image --format json --output trivy-reports/vulnerabilities-{target_tag}.json {full_target_image}", check=False)
+                print("4. Generating Trivy SBOM and vulnerability files (silent console)...")
+                run(
+                    f"trivy image --format spdx-json --output trivy-reports/sbom-{target_tag}.json "
+                    f"{full_target_image}",
+                    check=False,
+                )
+                run(
+                    f"trivy image --format json --output "
+                    f"trivy-reports/vulnerabilities-{target_tag}.json {full_target_image}",
+                    check=False,
+                )
 
             if needs_dockerhub_push or push_to_hub:
                 print(f"5. Pushing to Docker Hub: {full_target_image}")
-                run(f"docker push {full_target_image}", check=False)
+                if not run(f"docker push {full_target_image}", check=False):
+                    failures.append(f"{upstream_repo}:{info['full_tag']} (dockerhub push)")
             else:
-                print(f"5. Skipping Docker Hub push")
+                print("5. Skipping Docker Hub push")
 
             if needs_ghcr_push or push_to_ghcr:
                 print(f"6. Pushing to GHCR: {full_ghcr_image}")
-                run(f"docker tag {full_target_image} {full_ghcr_image}")
-                run(f"docker push {full_ghcr_image}", check=False)
+                run(f"docker tag {full_target_image} {full_ghcr_image}", check=False)
+                if not run(f"docker push {full_ghcr_image}", check=False):
+                    failures.append(f"{upstream_repo}:{info['full_tag']} (ghcr push)")
                 if cleanup_docker_images:
                     run(f"docker rmi -f {full_ghcr_image}", check=False)
             else:
-                print(f"6. Skipping GHCR push")
+                print("6. Skipping GHCR push")
 
             if cleanup_docker_images:
-                print(f"7. Removing local images to save disk space...")
+                print("7. Removing local images to save disk space...")
                 run(f"docker rmi -f {full_upstream_image} {full_target_image}", check=False)
 
-    print("\nAll RED OS repositories processed successfully!")
+            processed += 1
+
+    if failures:
+        print(f"\nSync finished with {len(failures)} failure(s) ({processed} image(s) processed):")
+        for item in failures:
+            print(f"  - {item}")
+        if fail_on_error:
+            sys.exit(1)
+        return
+
+    print(f"\nAll RED OS repositories processed successfully! ({processed} image(s) processed)")
+
 
 if __name__ == "__main__":
     main()

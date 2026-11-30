@@ -1,0 +1,4 @@
+# Generated at CI time by scripts/install-redos-ca.sh — do not commit bundles.
+*.pem
+*.crt
+!.gitkeep
