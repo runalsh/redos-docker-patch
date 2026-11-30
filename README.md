@@ -43,11 +43,13 @@ export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
 
 ## CI (GitHub Actions)
 
-`gu-st.ru` archives ship **GOST 2025** certs. OpenSSL/Python/Go cannot load them, so importing the official bundle on CI is a dead end. The registry is declared insecure instead, as the very first step before anything touches TLS:
+`gu-st.ru` archives ship **GOST 2025** certs. OpenSSL/Python/Go cannot load them, so importing the official bundle on CI is a dead end. The registry is declared insecure instead, as the very first step:
 
-- `{"insecure-registries": ["registry.red-soft.ru"]}` merged into `/etc/docker/daemon.json`, then `docker` restarted;
-- the step fails loudly (with `journalctl -u docker`) unless `docker info` lists the host under **Insecure Registries** — no silent `|| true`;
-- `sync.py` runs with `REGISTRY_INSECURE_TLS=true`, because the GitHub Python toolchain ships its own CA bundle.
+- `{"insecure-registries": ["registry.red-soft.ru"]}` merged into `/etc/docker/daemon.json`;
+- `"features": {"containerd-snapshotter": false}` forces the classic image store — dockerd 28 pulls through containerd, which ignores `insecure-registries` (this is why pulls kept failing with `x509` while `docker info` already listed the host);
+- config is backed up and restored automatically if dockerd refuses to start;
+- `sync.py` runs with `REGISTRY_INSECURE_TLS=true` (GitHub Python ships its own CA bundle);
+- **skopeo fallback**: if a `docker pull` still fails on TLS, `sync.py` retries with `skopeo copy --src-tls-verify=false docker://… docker-daemon:…`, bypassing dockerd's TLS stack.
 
 Runner-local: the daemon config lives only for the job, and it disables certificate verification for `registry.red-soft.ru` on that runner.
 

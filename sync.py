@@ -335,6 +335,42 @@ def run(cmd, check=True):
     return code == 0
 
 
+def skopeo_pull(image):
+    """Fetch an image without dockerd's TLS stack (skopeo skips upstream verify)."""
+    skopeo = shutil.which("skopeo")
+    if not skopeo:
+        print("skopeo is not installed; cannot bypass dockerd TLS")
+        return None
+    cmd = [
+        skopeo,
+        "copy",
+        "--src-tls-verify=false",
+        f"docker://{image}",
+        f"docker-daemon:{image}",
+    ]
+    print("Retrying via skopeo:", " ".join(cmd))
+    return subprocess.run(cmd, capture_output=True)
+
+
+def docker_pull(image):
+    """docker pull with skopeo fallback when dockerd rejects the registry TLS."""
+    proc = subprocess.run(f"docker pull {image}", shell=True, capture_output=True)
+    sys.stdout.write(proc.stdout.decode("utf-8", "replace"))
+    sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+    if proc.returncode == 0:
+        return proc
+
+    err = proc.stderr.decode("utf-8", "replace")
+    if "x509" in err or "certificate" in err.lower() or "tls" in err.lower():
+        fallback = skopeo_pull(image)
+        if fallback is not None:
+            sys.stdout.write(fallback.stdout.decode("utf-8", "replace"))
+            sys.stderr.write(fallback.stderr.decode("utf-8", "replace"))
+            if fallback.returncode == 0:
+                return fallback
+    return proc
+
+
 def main():
     repos = load_repositories(CONFIG_FILE)
     push_to_hub = env_bool("PUSH_TO_DOCKERHUB")
@@ -415,11 +451,7 @@ def main():
                     continue
 
             print(f"1. Pulling upstream: {full_upstream_image}")
-            pull = subprocess.run(
-                f"docker pull {full_upstream_image}", shell=True, capture_output=True
-            )
-            sys.stdout.write(pull.stdout.decode("utf-8", "replace"))
-            sys.stderr.write(pull.stderr.decode("utf-8", "replace"))
+            pull = docker_pull(full_upstream_image)
             if pull.returncode != 0:
                 pull_err = pull.stderr.decode("utf-8", "replace")
                 if "x509" in pull_err or "certificate" in pull_err.lower():
@@ -430,7 +462,8 @@ def main():
                         "the docker service, or pin the served chain: "
                         f"openssl s_client -showcerts -servername {host} -connect "
                         f"{host}:443 </dev/null | awk '/BEGIN CERTIFICATE/,/END "
-                        f"CERTIFICATE/' | sudo tee /etc/docker/certs.d/{host}/ca.crt"
+                        f"CERTIFICATE/' | sudo tee /etc/docker/certs.d/{host}/ca.crt. "
+                        "Or install skopeo: pulls then bypass dockerd TLS entirely."
                     )
                 failures.append(f"{upstream_repo}:{info['full_tag']} (docker pull)")
                 continue
