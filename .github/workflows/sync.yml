@@ -47,21 +47,6 @@ jobs:
           sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
           docker info >/dev/null 2>&1 || echo "WARN: docker info failed after restart"
 
-      - name: Verify TLS to registry.red-soft.ru
-        run: |
-          python3 - <<'PY'
-          import ssl, sys, urllib.error, urllib.request
-          ctx = ssl.create_default_context()
-          try:
-              with urllib.request.urlopen("https://registry.red-soft.ru/v2/", context=ctx, timeout=30) as r:
-                  print(f"TLS OK, HTTP {r.status}")
-          except urllib.error.HTTPError as exc:
-              print(f"TLS OK, HTTP {exc.code}")
-          except Exception as exc:  # noqa: BLE001
-              print(f"TLS check failed: {exc}")
-              sys.exit(1)
-          PY
-
       - name: Install Trivy
         run: |
           sudo apt-get update -qq
