@@ -30,6 +30,8 @@ if [[ "$HOST" == *:* ]]; then
 else
     CONNECT="$HOST:$PORT"
 fi
+ROOT_ZIP_URL="${CA_ROOT_ZIP_URL:-https://gu-st.ru/content/lending/linux_russian_trusted_root_ca_pem.zip}"
+SUB_ZIP_URL="${CA_SUB_ZIP_URL:-https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.zip}"
 BUNDLE="$CERTS_DIR/redos-ca-bundle.pem"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -57,29 +59,47 @@ PY
     fi
 }
 
-# Append a single certificate file as PEM; convert DER when needed.
+# Is the certificate loadable by python ssl (RSA/ECDSA)? GOST certs are not.
+cert_usable() {
+    local pem="$1"
+    [ -s "$pem" ] || return 1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$pem" <<'PY' >/dev/null 2>&1
+import ssl, sys
+ssl.create_default_context().load_verify_locations(cafile=sys.argv[1])
+PY
+        return $?
+    fi
+    openssl x509 -in "$pem" -noout >/dev/null 2>&1
+}
+
+# Append a single certificate as PEM; convert DER, skip GOST/unsupported ones.
 append_cert() {
-    local file="$1"
+    local file="$1" pem="$TMP_DIR/single.pem"
+    rm -f "$pem"
     if grep -q -- '-----BEGIN CERTIFICATE-----' "$file" 2>/dev/null; then
-        cat "$file" >> "$BUNDLE"
-        return 0
-    fi
-    if openssl x509 -inform DER -in "$file" -out "$TMP_DIR/converted.pem" 2>/dev/null; then
+        cp "$file" "$pem"
+    elif openssl x509 -inform DER -in "$file" -out "$pem" 2>/dev/null; then
         echo "NOTE: converted DER certificate to PEM: $file"
-        cat "$TMP_DIR/converted.pem" >> "$BUNDLE"
+    else
+        echo "WARN: skipped file without a certificate: $file"
+        return 1
+    fi
+    if cert_usable "$pem"; then
+        cat "$pem" >> "$BUNDLE"
         return 0
     fi
-    echo "WARN: skipped file without a certificate: $file"
+    echo "WARN: certificate unusable by python/openssl (GOST?) - skipped: $file"
     return 1
 }
 
 echo "== Downloading Russian Trusted CA archives (gu-st.ru) =="
-if fetch https://gu-st.ru/content/lending/linux_russian_trusted_root_ca_pem.zip "$TMP_DIR/root.zip"; then
+if fetch "$ROOT_ZIP_URL" "$TMP_DIR/root.zip"; then
     unzip_quiet "$TMP_DIR/root.zip" "$TMP_DIR/root" || echo "WARN: cannot unpack root CA archive"
 else
     echo "WARN: cannot download Russian Trusted Root CA archive"
 fi
-if fetch https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.zip "$TMP_DIR/sub.zip"; then
+if fetch "$SUB_ZIP_URL" "$TMP_DIR/sub.zip"; then
     unzip_quiet "$TMP_DIR/sub.zip" "$TMP_DIR/sub" || echo "WARN: cannot unpack sub CA archive"
 else
     echo "WARN: cannot download Russian Trusted Sub CA archive"

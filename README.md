@@ -24,7 +24,8 @@ Fix: `scripts/install-redos-ca.sh`
 
 - downloads the official CA archives from the Gosuslugi portal (`gu-st.ru`);
 - writes a PEM bundle to `certs/redos-ca-bundle.pem` (loaded by `sync.py` via `REGISTRY_CA_FILE`);
-- with `INSTALL_SYSTEM=1` as root, installs the bundle into the system trust store and runs `update-ca-certificates`, so `dockerd` and `curl` trust the registry too.
+- validates every certificate with Python `ssl` and skips **GOST 2025** certs — OpenSSL/Python/Go cannot use them, and one such block makes the whole bundle unloadable (`[X509] PEM lib`);
+- with `INSTALL_SYSTEM=1` (default when run as root) installs the bundle into the system trust store and runs `update-ca-certificates`, so `dockerd` and `curl` trust the registry too.
 
 If `gu-st.ru` is unreachable (geo-blocking, outages), the script pins the chain served by the registry itself, so the sync still proceeds with a verified pinned anchor. `sync.py` does the same automatically if the bundle turns out empty/unloadable: it re-pins the served chain and retries.
 
