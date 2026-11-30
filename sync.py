@@ -423,10 +423,14 @@ def main():
             if pull.returncode != 0:
                 pull_err = pull.stderr.decode("utf-8", "replace")
                 if "x509" in pull_err or "certificate" in pull_err.lower():
+                    host, _ = split_host(REGISTRY_HOST)
                     print(
-                        "HINT: dockerd does not trust the registry CA. Run "
-                        "scripts/install-redos-ca.sh with INSTALL_SYSTEM=1 as root, "
-                        "then restart the docker service."
+                        "HINT: dockerd does not trust the registry. Add the host to "
+                        '"insecure-registries" in /etc/docker/daemon.json and restart '
+                        "the docker service, or pin the served chain: "
+                        f"openssl s_client -showcerts -servername {host} -connect "
+                        f"{host}:443 </dev/null | awk '/BEGIN CERTIFICATE/,/END "
+                        f"CERTIFICATE/' | sudo tee /etc/docker/certs.d/{host}/ca.crt"
                     )
                 failures.append(f"{upstream_repo}:{info['full_tag']} (docker pull)")
                 continue

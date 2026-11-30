@@ -28,17 +28,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-
-      # registry.red-soft.ru chain is signed by the Russian Trusted Root/Sub CA
-      # (GOST 2025, Mintsifry). GOST certs are unusable by OpenSSL/Python/Go,
-      # so the CA bundle path is dead there. Declare the registry insecure:
-      # python gets REGISTRY_INSECURE_TLS, dockerd gets insecure-registries.
-      - name: Mark registry as insecure (dockerd + sync.py)
+      - name: Declare registry insecure in dockerd (daemon.json)
         run: |
+          set -eu
           sudo python3 - <<'PY'
           import json, os
           path = "/etc/docker/daemon.json"
@@ -56,8 +48,26 @@ jobs:
               json.dump(cfg, fh, indent=2)
           print(open(path).read())
           PY
-          sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
-          docker info 2>/dev/null | grep -A2 -i "insecure" || echo "WARN: docker info shows no insecure registries"
+
+          sudo systemctl restart docker || sudo service docker restart
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            docker info >/dev/null 2>&1 && break
+            sleep 2
+          done
+          INFO=$(docker info 2>&1) || { echo "$INFO"; sudo journalctl -u docker -n 60 --no-pager || true; exit 1; }
+          echo "$INFO" | sed -n '/Insecure Registries:/,/^$/p'
+          if echo "$INFO" | sed -n '/Insecure Registries:/,/^$/p' | grep -q 'registry.red-soft.ru'; then
+            echo "OK: dockerd skips TLS verify for registry.red-soft.ru"
+          else
+            echo "ERROR: insecure-registries not active for registry.red-soft.ru"
+            sudo journalctl -u docker -n 60 --no-pager || true
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
 
       - name: Install Trivy
         run: |

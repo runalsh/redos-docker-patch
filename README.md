@@ -39,21 +39,25 @@ bash scripts/install-redos-ca.sh
 export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
 ```
 
+---
+
 ## CI (GitHub Actions)
 
-CI runners cannot use the GOST-signed chain: `scripts/install-redos-ca.sh` downloads GOST 2025 certs from `gu-st.ru`, which OpenSSL/Python/Go cannot load. So the workflow declares `registry.red-soft.ru` insecure instead:
+`gu-st.ru` archives ship **GOST 2025** certs. OpenSSL/Python/Go cannot load them, so importing the official bundle on CI is a dead end. The registry is declared insecure instead, as the very first step before anything touches TLS:
 
-- dockerd: `insecure-registries: ["registry.red-soft.ru"]` merged into `/etc/docker/daemon.json` (runner-local, ephemeral);
-- `sync.py`: `REGISTRY_INSECURE_TLS=true` (certificate verification disabled, loud warning printed).
+- `{"insecure-registries": ["registry.red-soft.ru"]}` merged into `/etc/docker/daemon.json`, then `docker` restarted;
+- the step fails loudly (with `journalctl -u docker`) unless `docker info` lists the host under **Insecure Registries** — no silent `|| true`;
+- `sync.py` runs with `REGISTRY_INSECURE_TLS=true`, because the GitHub Python toolchain ships its own CA bundle.
+
+Runner-local: the daemon config lives only for the job, and it disables certificate verification for `registry.red-soft.ru` on that runner.
 
 ```bash
-scripts/install-redos-ca.sh
+# local run with a verified pinned chain instead
+bash scripts/install-redos-ca.sh
 export REGISTRY_CA_FILE=./certs/redos-ca-bundle.pem
 ```
 
-`REGISTRY_INSECURE_TLS=true` disables certificate verification entirely and prints a loud warning. Prefer the CA bundle for local runs; note the GOST limitation above.
-
----
+`REGISTRY_INSECURE_TLS=true` disables certificate verification entirely and prints a loud warning. Prefer the pinned chain for local runs.
 
 ## 📦 Available Images and Registries
 
