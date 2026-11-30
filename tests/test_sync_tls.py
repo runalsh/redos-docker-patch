@@ -189,6 +189,20 @@ def main():
         assert ctx_insecure.verify_mode == ssl.CERT_NONE
         assert sync.get_upstream_tags("ubi8/ubi", ctx_insecure) == tags
         print("PASS: REGISTRY_INSECURE_TLS opt-out works")
+        os.environ.pop("REGISTRY_INSECURE_TLS", None)
+
+        # 5. broken bundle (empty file) is skipped, chain is pinned instead
+        empty_bundle = os.path.join(workdir, "empty-bundle.pem")
+        open(empty_bundle, "wb").close()
+        os.environ["REGISTRY_CA_FILE"] = empty_bundle
+        pinned_bundle = os.path.join(workdir, "pinned-bundle.pem")
+        os.environ["REGISTRY_CA_BUNDLE"] = pinned_bundle
+        os.environ["REGISTRY_CA_PIN"] = "true"
+        ctx_pinned = sync.ensure_registry_trust()
+        assert os.path.getsize(pinned_bundle) > 0, "pinning produced no bundle"
+        assert b"BEGIN CERTIFICATE" in open(pinned_bundle, "rb").read()
+        assert sync.get_upstream_tags("ubi8/ubi", ctx_pinned) == tags
+        print(f"PASS: auto-pin recovered from broken bundle ({os.path.getsize(pinned_bundle)} bytes)")
 
         server.shutdown()
         print("ALL TESTS PASSED")

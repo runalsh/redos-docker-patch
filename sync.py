@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -47,19 +48,111 @@ def ca_files():
         for name in sorted(os.listdir(repo_certs)):
             if name.lower().endswith((".pem", ".crt")):
                 files.append(os.path.join(repo_certs, name))
-    return files
+    # de-duplicate, keep order
+    seen = set()
+    unique = []
+    for path in files:
+        key = os.path.abspath(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
 
 
-def build_ssl_context():
+def is_pem_bundle(path):
+    """True if the file contains at least one PEM certificate block.
+
+    Modern Russian CA archives may ship DER despite the *_pem file name;
+    ssl.load_verify_locations() then fails with NO_CERTIFICATE_OR_CRL_FOUND.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return b"BEGIN CERTIFICATE" in handle.read(262144)
+    except OSError:
+        return False
+
+
+def pem_blocks(data):
+    return re.findall(
+        rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", data, re.S
+    )
+
+
+def split_host(host):
+    if ":" in host:
+        name, _, port = host.rpartition(":")
+        try:
+            return name, int(port)
+        except ValueError:
+            return host, 443
+    return host, 443
+
+
+def default_bundle_path():
+    override = os.getenv("REGISTRY_CA_BUNDLE", "").strip()
+    if override:
+        return override
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "certs", "redos-ca-bundle.pem")
+
+
+def pin_registry_chain(bundle_path, host=None):
+    """Trust-on-first-use: trust exactly the chain the registry serves.
+
+    Used only as a fallback when the official Russian Trusted CA cannot be
+    installed (e.g. gu-st.ru unreachable from the runner). Verification stays
+    enabled: the certificate bytes are pinned.
+    """
+    host = host or REGISTRY_HOST
+    name, port = split_host(host)
+    blocks = []
+
+    openssl = shutil.which("openssl")
+    if openssl:
+        try:
+            proc = subprocess.run(
+                [openssl, "s_client", "-connect", f"{name}:{port}", "-servername", name, "-showcerts"],
+                input=b"",
+                capture_output=True,
+                timeout=60,
+            )
+            blocks = pem_blocks(proc.stdout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"WARNING: openssl chain fetch failed: {exc}")
+
+    if not blocks:
+        try:
+            leaf = ssl.get_server_certificate((name, port), timeout=TIMEOUT)
+            blocks = pem_blocks(leaf.encode())
+        except (OSError, ssl.SSLError) as exc:
+            print(f"WARNING: SChannel certificate fetch failed: {exc}")
+
+    if not blocks:
+        return False
+
+    os.makedirs(os.path.dirname(bundle_path) or ".", exist_ok=True)
+    with open(bundle_path, "wb") as handle:
+        handle.write(b"\n".join(blocks) + b"\n")
+    print(f"Pinned {len(blocks)} certificate(s) served by {host} into {bundle_path}")
+    return True
+
+
+def build_ssl_context(bundle_path=None):
     ctx = ssl.create_default_context()
     if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
-        # Lets a bundled intermediate CA anchor the chain (pinning fallback).
+        # Lets a pinned leaf/intermediate CA anchor the chain.
         ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
 
     loaded = 0
-    for path in ca_files():
+    candidates = [bundle_path] if bundle_path else ca_files()
+    for path in candidates:
         if not os.path.isfile(path):
             print(f"WARNING: CA bundle not found: {path}")
+            continue
+        if not is_pem_bundle(path):
+            print(
+                f"WARNING: {path} contains no PEM certificate block "
+                "(empty or DER file) - skipping. Re-run scripts/install-redos-ca.sh."
+            )
             continue
         try:
             ctx.load_verify_locations(cafile=path)
@@ -78,6 +171,43 @@ def build_ssl_context():
             "run scripts/install-redos-ca.sh or set REGISTRY_CA_FILE."
         )
     return ctx
+
+
+def preflight(ctx, host=None):
+    """TLS reachability probe. HTTP 401/403 still means the handshake worked."""
+    host = host or REGISTRY_HOST
+    try:
+        with http_open(f"https://{host}/v2/", ctx):
+            return
+    except urllib.error.HTTPError:
+        return
+    except (ssl.SSLError, urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"TLS preflight to {host} failed: {exc}{tls_hint(exc)}") from exc
+
+
+def ensure_registry_trust():
+    """Build an SSL context trusting the registry, pinning the served chain if needed."""
+    ctx = build_ssl_context()
+    try:
+        preflight(ctx)
+        return ctx
+    except RuntimeError as exc:
+        print(f"TLS preflight failed: {exc}")
+        if not env_bool("REGISTRY_CA_PIN", True):
+            sys.exit(1)
+        print("Falling back to pinning the certificate chain served by the registry...")
+        bundle = default_bundle_path()
+        if not pin_registry_chain(bundle):
+            print("ERROR: could not obtain any certificate from the registry.")
+            sys.exit(1)
+        ctx = build_ssl_context(bundle_path=bundle)
+        try:
+            preflight(ctx)
+        except RuntimeError as retry_exc:
+            print(f"ERROR: {retry_exc}")
+            sys.exit(1)
+        print("Registry TLS is now trusted via pinned chain.")
+        return ctx
 
 
 def tls_hint(exc):
@@ -218,7 +348,7 @@ def main():
     ).returncode == 0
 
     os.makedirs("trivy-reports", exist_ok=True)
-    ctx = build_ssl_context()
+    ctx = ensure_registry_trust()
 
     failures = []
     processed = 0

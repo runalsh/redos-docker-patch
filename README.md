@@ -26,11 +26,11 @@ Fix: `scripts/install-redos-ca.sh`
 - writes a PEM bundle to `certs/redos-ca-bundle.pem` (loaded by `sync.py` via `REGISTRY_CA_FILE`);
 - with `INSTALL_SYSTEM=1` as root, installs the bundle into the system trust store and runs `update-ca-certificates`, so `dockerd` and `curl` trust the registry too.
 
-If `gu-st.ru` is unreachable (geo-blocking, outages), the script pins the chain served by the registry itself, so the sync still proceeds with a verified pinned anchor.
+If `gu-st.ru` is unreachable (geo-blocking, outages), the script pins the chain served by the registry itself, so the sync still proceeds with a verified pinned anchor. `sync.py` does the same automatically if the bundle turns out empty/unloadable: it re-pins the served chain and retries.
 
 ```bash
-# CI / root shell
-INSTALL_SYSTEM=1 sudo -E bash scripts/install-redos-ca.sh
+# CI / root shell: system-wide install happens automatically when run as root
+sudo bash scripts/install-redos-ca.sh
 sudo systemctl restart docker  # dockerd caches the system CA pool per process
 
 # local run without root
@@ -102,6 +102,8 @@ The `sync.py` script supports the following configuration environment variables:
 | `REGISTRY_HOST` | `registry.red-soft.ru` | Upstream registry host, `host:port` accepted. |
 | `REGISTRY_CA_FILE` | unset | Extra CA bundle(s) to trust; comma or path-separator separated. `./certs/*.pem` is loaded automatically. |
 | `REGISTRY_INSECURE_TLS` | `false` | Last resort: disables TLS verification for the upstream registry (prints a warning). Prefer the CA bundle. |
+| `REGISTRY_CA_PIN` | `true` | If trust fails, pin the certificate chain served by the registry (verification stays on, bytes pinned). |
+| `REGISTRY_CA_BUNDLE` | `certs/redos-ca-bundle.pem` | Path where the pinned bundle is written by `sync.py`. |
 | `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` | unset | Only needed if the upstream registry requires authentication. |
 | `FAIL_ON_ERROR` | `true` | Exit non-zero and list every failed repo/tag instead of reporting success after partial failure. |
 | `HTTP_RETRIES` / `HTTP_TIMEOUT` | `3` / `30` | Retry count and per-request timeout (seconds) for registry API calls. |

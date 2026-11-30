@@ -38,8 +38,9 @@ jobs:
       - name: Install Russian Trusted CA for RED OS registry
         run: |
           chmod +x scripts/install-redos-ca.sh
-          INSTALL_SYSTEM=1 REGISTRY_HOST=registry.red-soft.ru sudo -E bash scripts/install-redos-ca.sh
+          sudo bash scripts/install-redos-ca.sh
           sudo chown -R "$(id -u):$(id -g)" certs
+          grep -c 'BEGIN CERTIFICATE' certs/redos-ca-bundle.pem
           ls -l certs
 
       - name: Restart Docker daemon to reload system CA store
